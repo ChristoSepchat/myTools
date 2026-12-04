@@ -1,0 +1,268 @@
+
+-- %CSTD===========================================================*
+-- * Application. : EXPLOIT    Exploitation                        *
+-- * Composant. . : SYNCTBLPRC                    Type: SQLPRC     *
+-- *===============================================================*
+-- * Sous-système :                                                *
+-- * Fonction . . : Table synchronization (insert / update only)   *
+-- * Sous-fonction:                                                *
+-- *%S=============================================================*
+-- * Description:                                                  *
+-- *  Copies new rows (INSERT) and changed rows (UPDATE) from the  *
+-- *  source table to the target table. Rows are matched on the   *
+-- *  key fields of the source file.                               *
+-- *  BY DESIGN, NO ROW IS EVER DELETED FROM THE TARGET TABLE.     *
+-- *                                                               *
+-- *  Prerequisites (prepared by CL program SYNCTBLC):             *
+-- *   - alias QTEMP.SYNC_SRC  -> source table                     *
+-- *   - alias QTEMP.SYNC_TGT  -> target table                     *
+-- *   - QTEMP.FILEKEY         -> DSPFD TYPE(*ACCPTH) outfile      *
+-- *   - <P_LOGLIB>.SYNC_LOG   -> log table                        *
+-- *                                                               *
+-- *  Errors that prevent the run (no key) are written to the     *
+-- *  job log with a leading '**' so that SYNCTBLC can detect it.  *
+-- *                                                               *
+-- *  Manual call:                                                 *
+-- *   CALL SYNCTBLPRC ('PARAMPF', 'LIB_SRC', 'LIB_TGT', 'QTEMP')  *
+-- *%E=============================================================*
+-- * AUTEUR:    CSEPCHAT   20/04/2026                              *
+-- * MODIFS: ** CSEPCHAT   04/12/2026                              *
+-- *                                                               *
+-- %ECSTD==========================================================*
+
+     -- %EXEC DSPFD      FILE(*LIBL/QSQLSRC) TYPE(*ACCPTH) +
+     -- %EXEC        OUTPUT(*OUTFILE) OUTFILE(QTEMP/FILEKEY)
+     --
+CREATE OR REPLACE PROCEDURE SYNCTBLPRC (
+    IN  P_TABLE       VARCHAR(10),   -- Table (file) name
+    IN  P_BIBLIO_A    VARCHAR(10),   -- Source library
+    IN  P_BIBLIO_B    VARCHAR(10),   -- Target library
+    IN  P_LOGLIB      VARCHAR(10)    -- Library of the SYNC_LOG table
+)
+LANGUAGE SQL
+BEGIN
+
+    -- Error handling
+    DECLARE v_ok              INT            DEFAULT 1;   -- 0 = last statement failed
+    DECLARE v_sqlcode         INT            DEFAULT 0;
+    DECLARE v_sqlstate        CHAR(5)        DEFAULT '00000';
+    DECLARE v_sqlerrm         VARCHAR(300)   DEFAULT '';
+    DECLARE v_not_found       INT            DEFAULT 0;
+
+    -- Counters
+    DECLARE v_nb_keys         INT            DEFAULT 0;
+    DECLARE v_nb_insert       INT            DEFAULT 0;
+    DECLARE v_nb_update       INT            DEFAULT 0;
+    DECLARE v_nb_unchanged    INT            DEFAULT 0;
+    DECLARE v_nb_error        INT            DEFAULT 0;
+    DECLARE v_summary         VARCHAR(512)   DEFAULT '';
+
+    -- Dynamic SQL fragments
+    DECLARE v_sql_join        VARCHAR(4000)  DEFAULT '';  -- key join condition A <-> B
+    DECLARE v_sql_key_val     VARCHAR(4000)  DEFAULT '';  -- key value expression (log)
+    DECLARE v_sql_compare     VARCHAR(32000) DEFAULT '';  -- " OR A.col <> B.col" list
+    DECLARE v_sql_insert_cols VARCHAR(16000) DEFAULT '';  -- column list
+    DECLARE v_sql_insert_vals VARCHAR(16000) DEFAULT '';  -- A.column list
+    DECLARE v_stmt            VARCHAR(32000) DEFAULT '';
+
+    DECLARE cur_unchanged CURSOR FOR stmt_unchanged;
+
+    -- Any SQL error: remember it and continue (the caller decides what to log)
+    DECLARE CONTINUE HANDLER FOR SQLEXCEPTION
+    BEGIN
+        SET v_ok = 0;
+        GET DIAGNOSTICS CONDITION 1
+            v_sqlcode  = DB2_RETURNED_SQLCODE,
+            v_sqlstate = RETURNED_SQLSTATE,
+            v_sqlerrm  = MESSAGE_TEXT;
+        -- No SQLCODE (e.g. CPF error): take the last job log message instead
+        IF v_sqlcode = 0 THEN
+            SET v_sqlcode = -99999;
+            SELECT SUBSTR(MESSAGE_ID || ' ' || MESSAGE_TEXT, 1, 300)
+              INTO v_sqlerrm
+              FROM TABLE(QSYS2.JOBLOG_INFO('*')) J
+             ORDER BY ORDINAL_POSITION DESC
+             FETCH FIRST 1 ROW ONLY;
+        END IF;
+    END;
+
+    -- Absorb SQLCODE +100 (e.g. INSERT ... SELECT returning no row)
+    DECLARE CONTINUE HANDLER FOR NOT FOUND
+        SET v_not_found = 1;
+
+    -- ================================================================
+    --  STEP 1 : Build the key clauses from QTEMP.FILEKEY
+    --           (one row per key field; a file without key has a
+    --            single row with a blank APKEYF)
+    -- ================================================================
+    FOR key_loop AS key_cur CURSOR FOR
+        SELECT TRIM(APKEYF) AS KEY_FIELD
+          FROM QTEMP.FILEKEY
+         WHERE APKEYF <> ' '
+    DO
+        IF v_nb_keys > 0 THEN
+            SET v_sql_join        = v_sql_join        || ' AND ';
+            SET v_sql_key_val     = v_sql_key_val     || ' || ''/'' || ';
+            SET v_sql_insert_cols = v_sql_insert_cols || ', ';
+            SET v_sql_insert_vals = v_sql_insert_vals || ', ';
+        END IF;
+        SET v_sql_join        = v_sql_join
+                             || 'B.' || key_loop.KEY_FIELD || ' = A.' || key_loop.KEY_FIELD;
+        SET v_sql_key_val     = v_sql_key_val
+                             || 'TRIM(CHAR(A.' || key_loop.KEY_FIELD || '))';
+        SET v_sql_insert_cols = v_sql_insert_cols || key_loop.KEY_FIELD;
+        SET v_sql_insert_vals = v_sql_insert_vals || 'A.' || key_loop.KEY_FIELD;
+        SET v_nb_keys = v_nb_keys + 1;
+    END FOR;
+
+    IF v_nb_keys = 0 THEN
+        -- '**' prefix: detected by SYNCTBLC in the job log
+        CALL SYSTOOLS.LPRINTF('** Error, no key defined on table '
+                              || TRIM(P_BIBLIO_A) || '/' || TRIM(P_TABLE));
+        RETURN;
+    END IF;
+
+    -- ================================================================
+    --  STEP 2 : Add the data (non-key) columns, read from the
+    --           system catalog QSYS.QADBIFLD of the source table
+    -- ================================================================
+    FOR col_loop AS col_cur CURSOR FOR
+        SELECT TRIM(DBIFLD) AS COL_NAME, DBITYP AS COL_TYPE
+          FROM QSYS.QADBIFLD
+         WHERE DBILIB = P_BIBLIO_A
+           AND DBIFIL = P_TABLE
+           AND DBIDFI <> 'E'
+           AND DBIFLD NOT IN (SELECT APKEYF FROM QTEMP/FILEKEY)
+    DO
+        SET v_sql_insert_cols = v_sql_insert_cols || ', '   || col_loop.COL_NAME;
+        SET v_sql_insert_vals = v_sql_insert_vals || ', A.' || col_loop.COL_NAME;
+
+        -- Difference test, NULL-safe, depending on the data type
+        SET v_sql_compare = v_sql_compare || ' OR '
+            || CASE
+                   WHEN col_loop.COL_TYPE IN ('DATE', 'TIME', 'TIMESTAMP') THEN
+                       'COALESCE(CHAR(A.' || col_loop.COL_NAME || '),'''') <> '
+                    || 'COALESCE(CHAR(B.' || col_loop.COL_NAME || '),'''')'
+                   WHEN col_loop.COL_TYPE IN ('DECIMAL', 'NUMERIC', 'INTEGER', 'SMALLINT',
+                                              'BIGINT', 'FLOAT', 'REAL', 'DOUBLE') THEN
+                       'COALESCE(A.' || col_loop.COL_NAME || ',0) <> '
+                    || 'COALESCE(B.' || col_loop.COL_NAME || ',0)'
+                   ELSE
+                       'COALESCE(A.' || col_loop.COL_NAME || ','''') <> '
+                    || 'COALESCE(B.' || col_loop.COL_NAME || ','''')'
+               END;
+    END FOR;
+
+    -- ================================================================
+    --  STEP 3 : Log the start of the run
+    -- ================================================================
+    EXECUTE IMMEDIATE
+        'INSERT INTO ' || TRIM(P_LOGLIB) || '.SYNC_LOG '
+     || '(TABLE_NOM, OPERATION, CLE_COMPOSITE, CHAMPS_MODIF, JOB_NAME) VALUES ('''
+     || TRIM(P_TABLE) || ''', ''INFO'', ''---'', '
+     || '''Sync start ' || TRIM(P_BIBLIO_A) || '/' || TRIM(P_TABLE)
+     || ' -> ' || TRIM(P_BIBLIO_B) || '/' || TRIM(P_TABLE) || ''', QSYS2.JOB_NAME) WITH NC';
+
+    -- ================================================================
+    --  STEP 4 : Detailed log + unchanged count.
+    --           Must run BEFORE the INSERT/UPDATE: afterwards the
+    --           differences no longer exist.
+    -- ================================================================
+    -- Rows to update (present in A and B, with different values)
+    EXECUTE IMMEDIATE
+        'INSERT INTO ' || TRIM(P_LOGLIB) || '.SYNC_LOG '
+     || '(TABLE_NOM, OPERATION, CLE_COMPOSITE, CHAMPS_MODIF, JOB_NAME) '
+     || 'SELECT ''' || TRIM(P_TABLE) || ''', ''UPDATE'', '
+     || 'CAST(' || v_sql_key_val || ' AS VARCHAR(200)), ''Updated'', QSYS2.JOB_NAME '
+     || 'FROM QTEMP.SYNC_SRC A '
+     || 'INNER JOIN QTEMP.SYNC_TGT B ON ' || v_sql_join
+     || ' WHERE (1=0' || v_sql_compare || ') WITH NC';
+
+    -- Rows to insert (present in A only)
+    EXECUTE IMMEDIATE
+        'INSERT INTO ' || TRIM(P_LOGLIB) || '.SYNC_LOG '
+     || '(TABLE_NOM, OPERATION, CLE_COMPOSITE, CHAMPS_MODIF, JOB_NAME) '
+     || 'SELECT ''' || TRIM(P_TABLE) || ''', ''INSERT'', '
+     || 'CAST(' || v_sql_key_val || ' AS VARCHAR(200)), ''Inserted'', QSYS2.JOB_NAME '
+     || 'FROM QTEMP.SYNC_SRC A '
+     || 'WHERE NOT EXISTS (SELECT 1 FROM QTEMP.SYNC_TGT B WHERE ' || v_sql_join || ') WITH NC';
+
+    -- Unchanged rows (present in A and B, with identical values)
+    SET v_stmt =
+        'SELECT COUNT(*) FROM QTEMP.SYNC_SRC A '
+     || 'INNER JOIN QTEMP.SYNC_TGT B ON ' || v_sql_join
+     || ' WHERE NOT (1=0' || v_sql_compare || ')';
+    PREPARE stmt_unchanged FROM v_stmt;
+    OPEN    cur_unchanged;
+    FETCH   cur_unchanged INTO v_nb_unchanged;
+    CLOSE   cur_unchanged;
+
+    -- ================================================================
+    --  STEP 5 : INSERT new rows (present in A, missing in B)
+    -- ================================================================
+    SET v_ok = 1;
+    EXECUTE IMMEDIATE
+        'INSERT INTO QTEMP.SYNC_TGT (' || v_sql_insert_cols || ') '
+     || 'SELECT ' || v_sql_insert_vals || ' FROM QTEMP.SYNC_SRC A '
+     || 'WHERE NOT EXISTS (SELECT 1 FROM QTEMP.SYNC_TGT B WHERE ' || v_sql_join || ') WITH NC';
+    GET DIAGNOSTICS v_nb_insert = ROW_COUNT;
+
+    IF v_ok = 0 THEN
+        SET v_nb_insert = 0;
+        SET v_nb_error  = v_nb_error + 1;
+        EXECUTE IMMEDIATE
+            'INSERT INTO ' || TRIM(P_LOGLIB) || '/SYNC_LOG '
+         || '(TABLE_NOM, OPERATION, CLE_COMPOSITE, MSG_ERREUR, SQLCODE_VAL, JOB_NAME) '
+         || 'VALUES (''' || TRIM(P_TABLE) || ''', ''ERROR'', ''INSERT BATCH'', '''
+         || REPLACE(v_sqlerrm, '''', '''''') || ''', '
+         || TRIM(CHAR(v_sqlcode)) || ', QSYS2.JOB_NAME) WITH NC';
+    END IF;
+
+    -- ================================================================
+    --  STEP 6 : UPDATE changed rows (present in A and B, different)
+    --           Rows present only in B are left untouched: no DELETE.
+    -- ================================================================
+    SET v_ok = 1;
+    EXECUTE IMMEDIATE
+        'UPDATE QTEMP.SYNC_TGT B SET (' || v_sql_insert_cols || ') = '
+     || '(SELECT ' || v_sql_insert_vals || ' FROM QTEMP.SYNC_SRC A WHERE ' || v_sql_join || ') '
+     || 'WHERE EXISTS (SELECT 1 FROM QTEMP.SYNC_SRC A WHERE '
+     || v_sql_join || ' AND (1=0' || v_sql_compare || ')) WITH NC';
+    GET DIAGNOSTICS v_nb_update = ROW_COUNT;
+
+    IF v_ok = 0 THEN
+        SET v_nb_update = 0;
+        SET v_nb_error  = v_nb_error + 1;
+        EXECUTE IMMEDIATE
+            'INSERT INTO ' || TRIM(P_LOGLIB) || '/SYNC_LOG '
+         || '(TABLE_NOM, OPERATION, CLE_COMPOSITE, MSG_ERREUR, SQLCODE_VAL, JOB_NAME) '
+         || 'VALUES (''' || TRIM(P_TABLE) || ''', ''ERROR'', ''UPDATE BATCH'', '''
+         || REPLACE(v_sqlerrm, '''', '''''') || ''', '
+         || TRIM(CHAR(v_sqlcode)) || ', QSYS2.JOB_NAME) WITH NC';
+    END IF;
+
+    -- ================================================================
+    --  STEP 7 : Summary (job log + SYNC_LOG)
+    -- ================================================================
+    SET v_summary =
+        '=== SYNCTBL REPORT ===' || CHR(10)
+     || 'Table : ' || TRIM(P_BIBLIO_A) || '/' || TRIM(P_TABLE)
+     || ' -> '     || TRIM(P_BIBLIO_B) || '/' || TRIM(P_TABLE) || CHR(10)
+     || 'Run at : ' || CHAR(CURRENT TIMESTAMP) || CHR(10)
+     || ' INSERT => '      || TRIM(CHAR(v_nb_insert))
+     || ' - UPDATE => '    || TRIM(CHAR(v_nb_update))
+     || ' - UNCHANGED => ' || TRIM(CHAR(v_nb_unchanged))
+     || ' - ERROR => '     || TRIM(CHAR(v_nb_error)) || ' error(s)';
+
+    CALL SYSTOOLS.LPRINTF('INSERT . . : ' || TRIM(CHAR(v_nb_insert))    || ' row(s) inserted');
+    CALL SYSTOOLS.LPRINTF('UPDATE . . : ' || TRIM(CHAR(v_nb_update))    || ' row(s) updated');
+    CALL SYSTOOLS.LPRINTF('UNCHANGED  : ' || TRIM(CHAR(v_nb_unchanged)) || ' row(s) unchanged');
+    CALL SYSTOOLS.LPRINTF('ERROR  . . : ' || TRIM(CHAR(v_nb_error))     || ' failed statement(s)');
+
+    EXECUTE IMMEDIATE
+        'INSERT INTO ' || TRIM(P_LOGLIB) || '/SYNC_LOG '
+     || '(TABLE_NOM, OPERATION, CLE_COMPOSITE, CHAMPS_MODIF, JOB_NAME) VALUES ('''
+     || TRIM(P_TABLE) || ''', ''INFO'', ''---'', '''
+     || REPLACE(v_summary, '''', '''''') || ''', QSYS2.JOB_NAME) WITH NC';
+
+END;

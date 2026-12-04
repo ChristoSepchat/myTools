@@ -1,0 +1,181 @@
+     /*%CSTD===========================================================*      */
+     /** Application. : EXPLOIT    Exploitation                        *      */
+     /** Composant. . : SYNCTBLC                      Type: CLLE       *      */
+     /**===============================================================*      */
+     /** Sous-système :                                                *      */
+     /** Fonction . . : Table synchronization (insert / update only)   *      */
+     /** Sous-fonction:                                                *      */
+     /**%S=============================================================*      */
+     /** Description:                                                  *      */
+     /**  Command processing program of SYNCTBL.                       *      */
+     /**  - creates the QTEMP aliases SYNC_SRC / SYNC_TGT              *      */
+     /**  - creates the log table <LOGLIB>/SYNC_LOG if needed          *      */
+     /**  - extracts the key fields of the source file (DSPFD)         *      */
+     /**  - calls the SQL procedure SYNCTBLPRC                         *      */
+     /**  - checks the job log for a '**' error raised by SYNCTBLPRC   *      */
+     /**  By design, rows are never deleted from the target table.     *      */
+     /**%E=============================================================*      */
+     /** AUTEUR:    CSEPCHAT   20/04/2026                              *      */
+     /** MODIFS: ** CSEPCHAT   04/12/2026                              *      */
+     /**                                                               *      */
+     /*%ECSTD==========================================================*      */
+             PGM        PARM(&TABLE &BIBLIO_A &BIBLIO_B &LOGLIB)
+
+             /* Parameters received from command SYNCTBL */
+             DCL        VAR(&TABLE)     TYPE(*CHAR) LEN(10)
+             DCL        VAR(&BIBLIO_A)  TYPE(*CHAR) LEN(10)
+             DCL        VAR(&BIBLIO_B)  TYPE(*CHAR) LEN(10)
+             DCL        VAR(&LOGLIB)    TYPE(*CHAR) LEN(10)
+
+             /* Work variables */
+             DCL        VAR(&SQLSTMT)   TYPE(*CHAR) LEN(2000)
+             DCL        VAR(&MSGTEXT)   TYPE(*CHAR) LEN(512)
+             DCL        VAR(&MSGID)     TYPE(*CHAR) LEN(7)
+             DCL        VAR(&MSGDTA)    TYPE(*CHAR) LEN(512)
+             DCL        VAR(&LIB)       TYPE(*CHAR) LEN(10)
+             DCL        VAR(&RCDNBR)    TYPE(*DEC)  LEN(10 0) VALUE(0)
+
+             /* Global error monitoring */
+             MONMSG     MSGID(CPF0000 SQL0000 MCH0000) EXEC(GOTO +
+                          CMDLBL(ERROR))
+
+    /* =========================================================*/
+    /*  STEP 1 : Start message in the job log                   */
+    /* =========================================================*/
+             CHGVAR     VAR(&MSGTEXT) VALUE('SYNCTBL - Start of +
+                          synchronization ' *CAT %TRIM(&BIBLIO_A) +
+                          *CAT '/' *CAT %TRIM(&TABLE) +
+                          *CAT ' -> ' *CAT %TRIM(&BIBLIO_B) +
+                          *CAT '/' *CAT %TRIM(&TABLE))
+             SNDPGMMSG  MSG(&MSGTEXT) MSGTYPE(*INFO)
+
+    /* =========================================================*/
+    /*  STEP 2 : Create the QTEMP aliases                       */
+    /* =========================================================*/
+             RUNSQL     SQL('CREATE OR REPLACE ALIAS QTEMP.SYNC_SRC +
+                          FOR ' *CAT %TRIM(&BIBLIO_A) *CAT '.' +
+                          *CAT %TRIM(&TABLE)) +
+                          COMMIT(*NONE) NAMING(*SQL)
+
+             RUNSQL     SQL('CREATE OR REPLACE ALIAS QTEMP.SYNC_TGT +
+                          FOR ' *CAT %TRIM(&BIBLIO_B) *CAT '.' +
+                          *CAT %TRIM(&TABLE)) +
+                          COMMIT(*NONE) NAMING(*SQL)
+
+    /* =========================================================*/
+    /*  STEP 3 : Create the log table if needed                 */
+    /*  PRESERVE ROWS: the history of previous runs is kept     */
+    /* =========================================================*/
+             RUNSQL     SQL('CREATE OR REPLACE TABLE ' +
+                          *CAT %TRIM(&LOGLIB) +
+                          *CAT '.SYNC_LOG (LOG_ID INT GENERATED ALWAYS +
+                          AS IDENTITY, LOG_TS TIMESTAMP NOT NULL +
+                          DEFAULT CURRENT TIMESTAMP, +
+                          TABLE_NOM CHAR(10) NOT NULL, +
+                          OPERATION CHAR(6) NOT NULL, +
+                          CLE_COMPOSITE VARCHAR(200) NOT NULL, +
+                          CHAMPS_MODIF VARCHAR(500), +
+                          VALEURS_AVT VARCHAR(500), +
+                          VALEURS_APR VARCHAR(500), +
+                          MSG_ERREUR VARCHAR(300), +
+                          SQLCODE_VAL INT, +
+                          JOB_NAME VARCHAR(28)) +
+                          ON REPLACE PRESERVE ROWS') +
+                          COMMIT(*NONE) NAMING(*SQL)
+
+    /* =========================================================*/
+    /*  STEP 4 : Retrieve the key fields of the source file     */
+    /*  A file without key gives 1 record with a blank APKEYF:  */
+    /*  that case is detected by SYNCTBLPRC (step 5).           */
+    /* =========================================================*/
+             DSPFD      FILE(&BIBLIO_A/&TABLE) TYPE(*ACCPTH) +
+                          OUTPUT(*OUTFILE) OUTFILE(QTEMP/FILEKEY) +
+                          OUTMBR(*FIRST *REPLACE)
+
+             RTVMBRD    FILE(QTEMP/FILEKEY) NBRCURRCD(&RCDNBR)
+
+             IF         COND(&RCDNBR *EQ 0) THEN(DO)
+                CHGVAR     VAR(&MSGTEXT) VALUE('SYNCTBL - Error: no +
+                             key defined for ' *CAT %TRIM(&BIBLIO_A) +
+                             *CAT '/' *CAT %TRIM(&TABLE))
+                SNDPGMMSG  MSGID(CPF9898) MSGF(QCPFMSG) +
+                             MSGDTA(&MSGTEXT) MSGTYPE(*ESCAPE)
+             ENDDO
+
+    /* =========================================================*/
+    /*  STEP 5 : Call the SQL procedure SYNCTBLPRC              */
+    /*  then check the job log: a message starting with '**'    */
+    /*  means SYNCTBLPRC stopped on an error.                   */
+    /* =========================================================*/
+             RTVOBJD    OBJ(SYNCTBLPRC) OBJTYPE(*PGM) RTNLIB(&LIB)
+
+             CHGVAR     VAR(&SQLSTMT) VALUE('CALL ' *CAT &LIB *TCAT +
+                          '/SYNCTBLPRC (''' *CAT &TABLE +
+                          *TCAT ''', ''' *CAT &BIBLIO_A +
+                          *TCAT ''', ''' *CAT &BIBLIO_B +
+                          *TCAT ''', ''' *CAT &LOGLIB +
+                          *TCAT ''')')
+             RUNSQL     SQL(&SQLSTMT) COMMIT(*NONE)
+
+             /* Last job log message (logged commands excluded):  */
+             /* if it starts with '**', SIGNAL makes RUNSQL fail  */
+             CHGVAR     VAR(&SQLSTMT) VALUE('BEGIN +
+                          DECLARE V_MSG VARCHAR(512) DEFAULT ''''; +
+                          SELECT CAST(MESSAGE_TEXT AS VARCHAR(512)) +
+                          INTO V_MSG +
+                          FROM TABLE(QSYS2.JOBLOG_INFO(''*'')) +
+                          WHERE MESSAGE_TYPE NOT IN (''COMMAND'', +
+                          ''REQUEST'') +
+                          ORDER BY ORDINAL_POSITION DESC +
+                          FETCH FIRST 1 ROW ONLY; +
+                          IF V_MSG LIKE ''**%'' THEN +
+                          SIGNAL SQLSTATE ''75001'' +
+                          SET MESSAGE_TEXT = V_MSG; +
+                          END IF; +
+                          END')
+             RUNSQL     SQL(&SQLSTMT) COMMIT(*NONE) NAMING(*SQL)
+             MONMSG     MSGID(SQL9010) EXEC(DO)
+                CHGVAR     VAR(&MSGTEXT) VALUE('SYNCTBL - SYNCTBLPRC +
+                             stopped on an error, see the job log')
+                /* Get the text of the SIGNAL (diagnostic SQL0438) */
+ RCVDIAG:       RCVMSG     MSGTYPE(*DIAG) MSG(&MSGDTA) MSGID(&MSGID)
+                IF         COND(&MSGID *EQ 'SQL0438') THEN(CHGVAR +
+                             VAR(&MSGTEXT) VALUE(&MSGDTA))
+                ELSE       CMD(IF COND(&MSGID *NE ' ') THEN(GOTO +
+                             CMDLBL(RCVDIAG)))
+                SNDPGMMSG  MSGID(CPF9898) MSGF(QCPFMSG) +
+                             MSGDTA(&MSGTEXT) MSGTYPE(*ESCAPE)
+             ENDDO
+
+    /* =========================================================*/
+    /*  STEP 6 : Drop the QTEMP aliases                         */
+    /* =========================================================*/
+             RUNSQL     SQL('DROP ALIAS QTEMP.SYNC_SRC') +
+                          COMMIT(*NONE) NAMING(*SQL)
+
+             RUNSQL     SQL('DROP ALIAS QTEMP.SYNC_TGT') +
+                          COMMIT(*NONE) NAMING(*SQL)
+
+    /* =========================================================*/
+    /*  STEP 7 : Completion message                             */
+    /* =========================================================*/
+             CHGVAR     VAR(&MSGTEXT) VALUE('SYNCTBL - Completed: +
+                          results in ' *CAT %TRIM(&LOGLIB) *TCAT +
+                          '/SYNC_LOG and in the job log')
+             SNDPGMMSG  MSG(&MSGTEXT) MSGTYPE(*COMP)
+
+             GOTO       CMDLBL(ENDOFPGM)
+
+    /* =========================================================*/
+    /*  ERROR HANDLING                                          */
+    /* =========================================================*/
+ ERROR:
+             RCVMSG     MSGTYPE(*EXCP) MSGDTA(&MSGDTA) MSGID(&MSGID)
+             CHGVAR     VAR(&MSGTEXT) VALUE('SYNCTBL - Unexpected +
+                          error [' *CAT %TRIM(&MSGID) *CAT '] ' +
+                          *CAT %TRIM(&MSGDTA))
+             SNDPGMMSG  MSGID(CPF1956) MSGF(QCPFMSG) +
+                          MSGDTA(&MSGTEXT) MSGTYPE(*ESCAPE)
+
+ ENDOFPGM:
+             ENDPGM
